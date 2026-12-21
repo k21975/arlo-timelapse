@@ -12,10 +12,21 @@ numbers are approximate. Adjust freely.
 
 from __future__ import annotations
 
-VERSION = "2.26.0"
+VERSION = "2.27.0"
 
 # Newest first. Each entry: version, date (YYYY-MM-DD), and a list of changes.
 CHANGELOG = [
+    {
+        "version": "2.27.0",
+        "date": "2026-12-09",
+        "changes": [
+            "Videos now play inside the dashboard in a player with a ✕ Close button, instead of opening as a bare file. On a phone home-screen app (which has no Back button) that file screen was a dead end.",
+            "\"Save to phone\" never leaves the app: over https it downloads the video and then opens the share sheet (choose \"Save Video\" to put it in Photos); otherwise it opens the file in a separate browser view that has its own Done button.",
+            "New 🎞 Saved videos list: every build is kept as its own file, so you can play, save, or delete any of them. Deleting moves the video to trash/videos/ on the NAS (recoverable); photos are never touched. The newest video is still offered after a restart.",
+            "The Frames-per-second box now shows how long the video will be (e.g. \"≈ 2m 24s long · 4,321 photos at 30 fps\"), updating as you type.",
+            "Video files now support seeking/streaming (HTTP Range requests), which iPhone Safari requires to play video at all.",
+        ],
+    },
     {
         "version": "2.26.0",
         "date": "2026-11-23",

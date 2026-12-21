@@ -423,15 +423,16 @@ def _prune_empty_day_dirs() -> None:
         pass
 
 
-def _move_to_trash(path) -> None:
+def _move_to_trash(path, folder: str | None = None) -> None:
     """Move one saved frame into /data/trash/<day>/ (recoverable from the NAS).
+    `folder` overrides the trash sub-folder (videos go to trash/videos/).
 
     Same volume, so this is a fast rename. If a file of that name is already in
     the trash (deleted, put back, deleted again) the new one gets a numbered
     suffix -- nothing in the trash is ever overwritten. Raises on failure, and
     on failure the original is left where it was.
     """
-    dest_dir = config.TRASH_DIR / path.parent.name
+    dest_dir = config.TRASH_DIR / (folder or path.parent.name)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / path.name
     n = 1
@@ -835,6 +836,31 @@ PAGE = """<!DOCTYPE html>
   .chk input { width:auto; }
   .gearbtn.dl { border-color:#23e0b0; color:#9af5dd; box-shadow:0 0 10px rgba(35,224,176,.4); }
   .buildstat { font-size:.78rem; color:var(--dim); margin-top:8px; text-align:center; min-height:1.2em; }
+  .vlen { font-size:.74rem; color:var(--cyan); margin-top:6px; }
+
+  /* Saved-videos list. */
+  .vidrow { border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin:8px 0;
+            background:rgba(10,1,24,.55); }
+  .vidrow .vt { font-size:.86rem; color:var(--ink); font-weight:600; }
+  .vidrow .vm { font-size:.72rem; color:var(--dim); margin-top:2px; }
+  .vidrow .vb { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  .vidrow .vb .gearbtn { margin:0; padding:8px 12px; font-size:.68rem; }
+
+  /* Video player: full-screen, always has a close button, so a phone web app
+     (which has no browser Back button) can never get stuck on a video. */
+  #vplayer { position:fixed; inset:0; z-index:66; background:#000; display:none;
+             flex-direction:column; }
+  #vplayer.open { display:flex; }
+  #vplayer video { flex:1; min-height:0; width:100%; background:#000; }
+  #vplayer .pbar { display:flex; gap:10px; align-items:center; justify-content:space-between;
+                   padding:10px 12px calc(10px + env(safe-area-inset-bottom));
+                   background:rgba(10,1,24,.9); border-top:1px solid var(--line); }
+  #vplayer .pname { font-size:.74rem; color:var(--dim); overflow:hidden; text-overflow:ellipsis;
+                    white-space:nowrap; }
+  #vplayer .pbar .gearbtn { margin:0; padding:10px 14px; font-size:.7rem; white-space:nowrap; width:auto; }
+  #vplayer .ptop { display:flex; justify-content:flex-end;
+                   padding:calc(8px + env(safe-area-inset-top)) 10px 8px; }
+  #vplayer .ptop button { margin:0; width:auto; padding:9px 16px; font-size:.78rem; }
 
   /* Version number + history popup. */
   .version { text-align:center; margin-top:14px; }
@@ -997,16 +1023,19 @@ PAGE = """<!DOCTYPE html>
     <h3>Time-lapse video</h3>
     <div class="card">
       <div class="field"><label>Frames per second</label>
-        <input type="number" id="vfps" value="30" min="1" max="60" step="1"></div>
+        <input type="number" id="vfps" value="30" min="1" max="60" step="1">
+        <div class="vlen" id="vlen"></div></div>
       <div class="vopts">
         <label class="chk"><input type="checkbox" id="voverlay" {{OVERLAY_DEFAULT}}> Date/time overlay</label>
         <label class="chk"><input type="checkbox" id="vdeflicker" checked> Smooth flicker</label>
       </div>
       <button class="gearbtn" id="buildVideo">🎬  Build video</button>
-      <a id="buildDownload" class="gearbtn dl" style="display:none" href="/api/build/video">⬇  Download latest video</a>
+      <button type="button" class="gearbtn dl" id="buildWatch" style="display:none">▶  Watch new video</button>
       <div id="buildStatus" class="buildstat">Idle.</div>
+      <button type="button" class="gearbtn" id="openVideos">🎞  Saved videos</button>
       <div class="hint" style="margin-top:8px;">Builds one video from all captured frames.
-        This can take several minutes for a long project; you can leave the page.</div>
+        This can take several minutes for a long project; you can leave the page.
+        Every build is kept as its own video under 🎞 Saved videos.</div>
     </div>
 
     <h3>Logs</h3>
@@ -1111,6 +1140,29 @@ PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- Saved videos: every build, newest first. -->
+  <div class="overlay" id="videosOverlay">
+    <div class="sheet">
+      <button type="button" class="sheet-x" id="closeVideosX" aria-label="Close" title="Close">✕</button>
+      <h2>🎞 SAVED VIDEOS</h2>
+      <div class="note" id="vidCount">Loading…</div>
+      <div id="vidBody"></div>
+      <div class="actions">
+        <button type="button" class="btn-ghost" id="closeVideos">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Video player. -->
+  <div id="vplayer" role="dialog" aria-label="Video player">
+    <div class="ptop"><button type="button" class="btn-ghost" id="playerClose">✕  Close</button></div>
+    <video id="playerVideo" controls playsinline preload="metadata"></video>
+    <div class="pbar">
+      <div class="pname" id="playerName"></div>
+      <button type="button" class="gearbtn dl" id="playerSave">⬇  Save to phone</button>
+    </div>
+  </div>
+
   <!-- Generic confirm dialog (deletions + unsaved-settings). Sits above the
        other overlays and only closes via an explicit button press. -->
   <div class="overlay" id="confirmOverlay" style="z-index:70;">
@@ -1196,6 +1248,7 @@ function paint(s) {
       + (s.signal_note ? ' · ' + esc(s.signal_note) : '') + '</small>');
   document.getElementById('today').textContent = s.frames_today;
   document.getElementById('total').textContent = s.frames_total;
+  updateVideoLength();
 
   let dl = '—';
   if (s.window_start) {
@@ -1491,7 +1544,7 @@ let buildTimer = null;
 
 function paintBuild(s) {
   const el = document.getElementById('buildStatus');
-  const dl = document.getElementById('buildDownload');
+  const dl = document.getElementById('buildWatch');
   const btn = document.getElementById('buildVideo');
   if (s.state === 'running') {
     btn.disabled = true; btn.textContent = '⏳  Building…';
@@ -1503,7 +1556,7 @@ function paintBuild(s) {
       const mb = s.output_size ? '  (' + Math.round(s.output_size / 1048576) + ' MB)' : '';
       const fr = s.frames ? '  ·  ' + s.frames + ' frames' : '';
       el.textContent = '✓ ' + s.output_name + mb + fr;
-      dl.style.display = ''; dl.href = '/api/build/video?t=' + Date.now();
+      dl.style.display = ''; dl.dataset.name = s.output_name;
     } else if (s.state === 'error') {
       el.textContent = '✕ ' + (s.error || 'build failed — see Logs'); dl.style.display = 'none';
     } else {
@@ -1538,6 +1591,167 @@ document.getElementById('buildVideo').addEventListener('click', async () => {
   } catch (e) { toast('Could not start build.', true); }
   refreshBuild();
 });
+
+// "How long will it be?" -- every photo becomes one frame of the video.
+function fmtDur(sec) {
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), x = sec % 60;
+  return h ? h + 'h ' + m + 'm ' + x + 's' : (m ? m + 'm ' + x + 's' : x + 's');
+}
+function updateVideoLength() {
+  const el = document.getElementById('vlen');
+  const frames = lastStatus ? parseInt(lastStatus.frames_total, 10) : NaN;
+  const fps = parseInt(document.getElementById('vfps').value, 10);
+  if (isNaN(frames) || !(fps > 0)) { el.textContent = ''; return; }
+  el.textContent = frames
+    ? '≈ ' + fmtDur(frames / fps) + ' long  ·  ' + frames.toLocaleString() + ' photos at ' + fps + ' fps'
+    : 'No photos yet.';
+}
+document.getElementById('vfps').addEventListener('input', updateVideoLength);
+
+// ---- Saved videos + player ---------------------------------------------------
+const vidOverlay = document.getElementById('videosOverlay');
+const player = document.getElementById('vplayer');
+const playerVideo = document.getElementById('playerVideo');
+
+// "timelapse_20261209_182200.mp4" -> "Wed, Dec 9 · 18:22"
+function videoLabel(name) {
+  const m = /^timelapse_(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})/.exec(name);
+  return m ? fmtDay(m[1] + '-' + m[2] + '-' + m[3]) + ' · ' + m[4] + ':' + m[5] : name;
+}
+function fmtMB(bytes) { return (bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0) + ' MB'; }
+
+async function loadVideos() {
+  const body = document.getElementById('vidBody');
+  let vids = [];
+  try {
+    vids = (await (await fetch('/api/videos', { cache:'no-store' })).json()).videos || [];
+  } catch (e) {
+    document.getElementById('vidCount').textContent = 'Could not load videos.';
+    return;
+  }
+  const total = vids.reduce((n, v) => n + v.size, 0);
+  document.getElementById('vidCount').textContent = vids.length
+    ? vids.length + ' video' + (vids.length === 1 ? '' : 's') + ' · ' + fmtMB(total)
+      + ' on the NAS. Newest first. Deleting moves a video to the trash folder.'
+    : 'No videos yet — tap 🎬 Build video.';
+  body.innerHTML = vids.map((v, i) => {
+    const bits = [fmtMB(v.size)];
+    if (v.duration_sec != null) bits.unshift(fmtDur(v.duration_sec));
+    if (v.frames) bits.push(v.frames.toLocaleString() + ' photos @ ' + v.fps + ' fps');
+    if (v.overlay) bits.push('date overlay');
+    return '<div class="vidrow" data-name="' + esc(v.name) + '">'
+      + '<div class="vt">' + esc(videoLabel(v.name)) + (i === 0 ? ' · latest' : '') + '</div>'
+      + '<div class="vm">' + esc(bits.join('  ·  ')) + '</div>'
+      + '<div class="vb">'
+      + '<button type="button" class="gearbtn dl" data-act="play">▶ Play</button>'
+      + '<button type="button" class="gearbtn" data-act="save">⬇ Save</button>'
+      + '<button type="button" class="gearbtn danger" data-act="del">🗑 Delete</button>'
+      + '</div></div>';
+  }).join('');
+}
+
+document.getElementById('openVideos').addEventListener('click', () => {
+  vidOverlay.classList.add('open'); loadVideos();
+});
+['closeVideos', 'closeVideosX'].forEach(id =>
+  document.getElementById(id).addEventListener('click', () => vidOverlay.classList.remove('open')));
+document.getElementById('buildWatch').addEventListener('click', (e) => {
+  if (e.currentTarget.dataset.name) playerOpen(e.currentTarget.dataset.name);
+});
+
+document.getElementById('vidBody').addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  const name = b.closest('.vidrow').dataset.name;
+  if (b.dataset.act === 'play') playerOpen(name);
+  else if (b.dataset.act === 'save') saveVideo(name, b);
+  else if (b.dataset.act === 'del') {
+    const ans = await askModal('Delete this video?',
+      videoLabel(name) + ' will be moved to the trash folder on the NAS (trash/videos/), where it can be recovered. Your photos are not touched.', [
+      {label:'Delete', cls:'btn-danger', value:'yes'},
+      {label:'Cancel', cls:'btn-ghost',  value:'no'},
+    ]);
+    if (ans !== 'yes') return;
+    try {
+      const r = await fetch('/api/videos/delete', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name}),
+      });
+      toast(r.ok ? 'Video moved to trash.' : 'Could not delete the video.', !r.ok);
+    } catch (err) { toast('Could not reach the daemon.', true); }
+    loadVideos();
+  }
+});
+
+function playerOpen(name) {
+  player.dataset.name = name;
+  document.getElementById('playerName').textContent = videoLabel(name);
+  const sv = document.getElementById('playerSave');
+  sv.textContent = '⬇  Save to phone'; sv._file = null; sv.disabled = false;
+  playerVideo.src = '/videos/' + encodeURIComponent(name);
+  player.classList.add('open');
+}
+function playerClose() {
+  playerVideo.pause();
+  playerVideo.removeAttribute('src'); playerVideo.load();  // stop any download in progress
+  player.classList.remove('open');
+}
+document.getElementById('playerClose').addEventListener('click', playerClose);
+document.getElementById('playerSave').addEventListener('click', (e) =>
+  saveVideo(player.dataset.name, e.currentTarget));
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && player.classList.contains('open')) playerClose();
+});
+
+// Save a video to the phone without ever leaving the web app.
+//  * Where the browser can share files (iPhone/Android over https), the video is
+//    fetched first, then a second tap opens the share sheet -> "Save Video" puts
+//    it in Photos. (Two taps because the share sheet must open straight from a
+//    tap, and a big download takes longer than the browser allows.)
+//  * Otherwise the file opens in a separate browser view (target=_blank), which
+//    has its own Done button -- never inside this page, where a home-screen app
+//    has no Back button to get out again.
+async function saveVideo(name, btn) {
+  const url = '/videos/' + encodeURIComponent(name);
+  let canShare = false;
+  try {
+    canShare = window.isSecureContext && !!navigator.canShare
+      && navigator.canShare({ files: [new File([''], name, { type:'video/mp4' })] });
+  } catch (e) {}
+  if (!canShare) {
+    const a = document.createElement('a');
+    a.href = url + '?dl=1'; a.target = '_blank'; a.rel = 'noopener';
+    document.body.appendChild(a); a.click(); a.remove();
+    return;
+  }
+  if (btn._file && btn._file.name === name) {
+    try { await navigator.share({ files: [btn._file] }); }
+    catch (e) { if (e.name !== 'AbortError') toast('Could not open the share sheet.', true); }
+    return;
+  }
+  if (btn._busy) return;
+  btn._busy = true;
+  const label = btn.textContent;
+  try {
+    const r = await fetch(url, { cache:'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const size = parseInt(r.headers.get('Content-Length'), 10) || 0;
+    const reader = r.body.getReader();
+    const parts = []; let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value); got += value.length;
+      btn.textContent = '⏳ ' + (size ? Math.round(got * 100 / size) + '%' : fmtMB(got));
+    }
+    btn._file = new File(parts, name, { type:'video/mp4' });
+    btn.textContent = '📲 Tap to save';
+    toast('Ready — tap again, then choose "Save Video".');
+  } catch (e) {
+    btn.textContent = label;
+    toast('Could not download the video.', true);
+  } finally { btn._busy = false; }
+}
 
 // ---- Captures gallery --------------------------------------------------------
 const capOverlay = document.getElementById('capturesOverlay');
@@ -1879,25 +2093,53 @@ class _Handler(BaseHTTPRequestHandler):
         scheme = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip()
         return f"{scheme}://{host}"
 
-    def _send_file_stream(self, path, content_type: str, download_name: str | None = None) -> None:
+    def _send_file_stream(self, path, content_type: str, download_name: str | None = None,
+                          inline: bool = False) -> None:
         """Stream a (possibly large) file from disk in chunks, so a big rendered
-        video never has to be loaded fully into memory."""
+        video never has to be loaded fully into memory.
+
+        Honors a single "Range: bytes=a-b" request with a 206 reply. iPhone/iPad
+        Safari will not play a <video> at all without this, and it lets every
+        browser seek without re-downloading the whole file."""
         size = path.stat().st_size
-        self.send_response(200)
+        start, end = 0, size - 1
+        m = re.match(r"^bytes=(\d*)-(\d*)$", (self.headers.get("Range") or "").strip())
+        ranged = bool(m and (m.group(1) or m.group(2)))
+        if ranged:
+            if m.group(1):
+                start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), size - 1)
+            else:  # "bytes=-N" = the last N bytes
+                start = max(0, size - int(m.group(2)))
+            if start >= size or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        self.send_response(206 if ranged else 200)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(size))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if ranged:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         if download_name:
-            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            kind = "inline" if inline else "attachment"
+            self.send_header("Content-Disposition", f'{kind}; filename="{download_name}"')
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if self.command == "HEAD":
             return
+        remaining = end - start + 1
         with open(path, "rb") as f:
-            while True:
-                chunk = f.read(64 * 1024)
+            f.seek(start)
+            while remaining > 0:
+                chunk = f.read(min(256 * 1024, remaining))
                 if not chunk:
                     break
                 self.wfile.write(chunk)
+                remaining -= len(chunk)
 
     def _send(self, code: int, body: bytes, content_type: str,
               cache_control: str = "no-store") -> None:
@@ -2024,6 +2266,18 @@ class _Handler(BaseHTTPRequestHandler):
                     self._send_file_stream(vid, "video/mp4", download_name=vid.name)
                 else:
                     self._send(404, b"no video built yet", "text/plain")
+            elif path == "/api/videos":
+                body = json.dumps({"videos": builder.list_videos()}).encode("utf-8")
+                self._send(200, body, "application/json")
+            elif path.startswith("/videos/"):
+                # One saved video: /videos/timelapse_....mp4 plays in the page;
+                # add ?dl=1 to make the browser save it as a file instead.
+                vid = builder.video_path(path[len("/videos/"):])
+                if vid is not None:
+                    dl = "dl=1" in (self.path.split("?", 1) + [""])[1].split("&")
+                    self._send_file_stream(vid, "video/mp4", download_name=vid.name, inline=not dl)
+                else:
+                    self._send(404, b"no such video", "text/plain")
             elif path == "/latest.jpg":
                 snap = _latest_snapshot_path()
                 if snap is not None:
@@ -2128,6 +2382,19 @@ class _Handler(BaseHTTPRequestHandler):
                 log.info("Moved %d capture(s) to trash via dashboard.", n)
                 self._send(200, json.dumps({"deleted": n}).encode("utf-8"),
                            "application/json")
+            elif path == "/api/videos/delete":
+                # {"name": "timelapse_....mp4"} -> moved to /data/trash/videos/.
+                data = self._read_json()
+                vid = builder.video_path(str((data or {}).get("name") or ""))
+                if vid is None:
+                    self._send(404, b'{"error": "no such video"}', "application/json")
+                    return
+                _move_to_trash(vid, "videos")
+                meta = vid.with_suffix(".json")
+                if meta.exists():
+                    _move_to_trash(meta, "videos")
+                log.info("Moved video %s to trash via dashboard.", vid.name)
+                self._send(200, b'{"deleted": 1}', "application/json")
             elif path == "/api/captures/clear":
                 # Bulk delete: {"all": true} or {"before": "YYYY-MM-DD"}.
                 data = self._read_json()

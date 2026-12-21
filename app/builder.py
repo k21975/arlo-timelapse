@@ -16,7 +16,9 @@ Design (matches the rest of this app's "never break the daemon" rule):
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
+import re
 import subprocess
 import sys
 import threading
@@ -41,6 +43,7 @@ _state = {
     "output": None,      # absolute path of the finished mp4
     "error": None,
     "frames": None,
+    "building": None,    # file name being written by the running build
 }
 
 
@@ -62,15 +65,67 @@ def status() -> dict:
     return s
 
 
+# Rendered videos are named timelapse_YYYYMMDD_HHMMSS.mp4 (see _run). Anything
+# else in the output folder is ignored, and only names of this exact shape can be
+# served or trashed, so a request can never reach outside the folder.
+_VIDEO_RE = re.compile(r"^timelapse_\d{8}_\d{6}\.mp4$")
+
+
+def video_path(name: str) -> Path | None:
+    """The saved video called `name`, or None if the name isn't one of ours."""
+    if not _VIDEO_RE.match(name or ""):
+        return None
+    p = config.OUTPUT_DIR / name
+    return p if p.is_file() else None
+
+
+def list_videos() -> list[dict]:
+    """Every saved video, newest first, with size and (if known) fps/frames/length.
+
+    Every build writes a NEW file, so this is the whole history. The fps/frames
+    come from a small .json written next to the video at build time; videos made
+    before v2.27.0 don't have one and just show their size.
+    """
+    out = []
+    try:
+        files = [p for p in config.OUTPUT_DIR.iterdir() if _VIDEO_RE.match(p.name)]
+    except FileNotFoundError:
+        return out
+    # While a build runs, its half-written file is already on disk -- hide it.
+    with _lock:
+        building = _state["building"] if _state["state"] == "running" else None
+    for p in sorted(files, key=lambda p: p.name, reverse=True):
+        if p.name == building:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        item = {"name": p.name, "size": st.st_size, "mtime": int(st.st_mtime)}
+        try:
+            meta = json.loads(p.with_suffix(".json").read_text(encoding="utf-8"))
+            for k in ("fps", "frames", "duration_sec", "overlay", "deflicker"):
+                if k in meta:
+                    item[k] = meta[k]
+        except Exception:
+            pass
+        out.append(item)
+    return out
+
+
 def latest_output() -> Path | None:
-    """Path of the most recently finished video, if it still exists."""
+    """Path of the most recently finished video, if it still exists.
+
+    Falls back to the newest video on disk, so the dashboard still offers it
+    after a container restart (the build state itself lives only in memory)."""
     with _lock:
         out = _state["output"]
     if out:
         p = Path(out)
         if p.exists():
             return p
-    return None
+    vids = list_videos()
+    return video_path(vids[0]["name"]) if vids else None
 
 
 def start(options: dict) -> tuple[bool, str]:
@@ -80,7 +135,7 @@ def start(options: dict) -> tuple[bool, str]:
             return False, "A build is already running."
         _log_lines.clear()
         _state.update(state="running", phase="Starting…", started=time.time(),
-                      finished=None, output=None, error=None, frames=None)
+                      finished=None, output=None, error=None, frames=None, building=None)
     threading.Thread(target=_run, args=(options,), name="video-build", daemon=True).start()
     return True, "Build started."
 
@@ -100,9 +155,10 @@ def _run(options: dict) -> None:
         config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         out = config.OUTPUT_DIR / f"timelapse_{stamp}.mp4"
+        fps = _int(options.get("fps"), 30, 1, 120)
+        _set(building=out.name)
 
-        cmd = [sys.executable, str(_COMPILE_PY), "--out", str(out),
-               "--fps", str(_int(options.get("fps"), 30, 1, 120))]
+        cmd = [sys.executable, str(_COMPILE_PY), "--out", str(out), "--fps", str(fps)]
         if options.get("overlay"):
             cmd.append("--overlay")
         if options.get("deflicker"):
@@ -130,17 +186,33 @@ def _run(options: dict) -> None:
         rc = proc.wait()
 
         if rc == 0 and out.exists():
-            _set(state="done", phase="Done", finished=time.time(), output=str(out))
+            _write_meta(out, fps, options)
+            _set(state="done", phase="Done", finished=time.time(), output=str(out), building=None)
             _append("Finished: " + out.name)
             log.info("Video build finished: %s", out)
         else:
             msg = f"compile.py exited with code {rc}" + ("" if out.exists() else " (no output produced)")
-            _set(state="error", phase="Failed", finished=time.time(), error=msg)
+            _set(state="error", phase="Failed", finished=time.time(), error=msg, building=None)
             log.error("Video build failed: %s", msg)
     except Exception as exc:
-        _set(state="error", phase="Failed", finished=time.time(), error=str(exc))
+        _set(state="error", phase="Failed", finished=time.time(), error=str(exc), building=None)
         _append("ERROR: " + str(exc))
         log.exception("Video build crashed: %s", exc)
+
+
+def _write_meta(out: Path, fps: int, options: dict) -> None:
+    """Remember how a video was made (fps, frame count, length) in a sidecar
+    .json, so the saved-videos list can show it. Best effort only."""
+    with _lock:
+        frames = _state["frames"]
+    meta = {"fps": fps, "frames": frames,
+            "overlay": bool(options.get("overlay")), "deflicker": bool(options.get("deflicker"))}
+    if frames:
+        meta["duration_sec"] = round(frames / fps, 1)
+    try:
+        out.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
+    except Exception as exc:
+        log.warning("Could not write video info for %s: %s", out.name, exc)
 
 
 def _update_phase(line: str) -> None:
